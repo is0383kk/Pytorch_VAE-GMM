@@ -1,183 +1,466 @@
-from __future__ import print_function
-import os
-import argparse
+"""
+Variational Autoencoder (VAE) module for the VAE-GMM mutual learning system.
+
+This module provides the VAE implementation with encoder-decoder architecture,
+training functionality, and utilities for latent space visualization and image reconstruction.
+"""
+
+from dataclasses import dataclass
+from typing import Optional, Tuple
+
+import matplotlib.pyplot as plt
+import numpy as np
 import torch
 import torch.utils.data
 from torch import nn, optim
 from torch.nn import functional as F
+from torch.utils.data import DataLoader
 from torchvision.utils import save_image
-import numpy as np
-import matplotlib.pyplot as plt
-from tool import visualize_ls, sample, get_param
-device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
+
+from tool import get_param, sample, visualize_ls
 
 
-x_dim=12 # dimention of latent variable
+@dataclass
+class VAEConfig:
+    """Configuration class for VAE parameters."""
+
+    # Architecture parameters
+    latent_dim: int = 12  # Dimension of latent variable
+    input_dim: int = 784  # MNIST image dimension (28x28)
+    hidden_dim: int = 256  # Hidden layer dimension
+
+    # Training parameters
+    learning_rate: float = 1e-3
+    reconstruction_loss: str = "bce"  # Binary cross-entropy for MNIST
+
+    # Visualization parameters
+    log_interval: int = 50  # Logging interval during training
+
+
 class VAE(nn.Module):
-    def __init__(self):
+    """
+    Variational Autoencoder with encoder-decoder architecture for MNIST.
+
+    The VAE includes:
+    - Encoder: Maps input images to latent space (mean and log-variance)
+    - Decoder: Reconstructs images from latent representations
+    - Reparameterization: Enables backpropagation through stochastic sampling
+    """
+
+    def __init__(self, config: VAEConfig) -> None:
+        """
+        Initialize VAE network layers.
+
+        Args:
+            config: VAE configuration containing architecture parameters
+        """
         super(VAE, self).__init__()
+        self.config = config
 
-        self.fc1 = nn.Linear(784, 256)
-        self.fc21 = nn.Linear(256, x_dim)
-        self.fc22 = nn.Linear(256, x_dim)
-        self.fc3 = nn.Linear(x_dim, 256)
-        self.fc4 = nn.Linear(256, 784)
-        
-    def encode(self, o_d):
-        h1 = F.relu(self.fc1(o_d))
-        return self.fc21(h1), self.fc22(h1)
+        # Encoder layers
+        self.encoder_hidden = nn.Linear(config.input_dim, config.hidden_dim)
+        self.encoder_mu = nn.Linear(config.hidden_dim, config.latent_dim)
+        self.encoder_logvar = nn.Linear(config.hidden_dim, config.latent_dim)
 
-    def reparameterize(self, mu, logvar):
-        std = torch.exp(0.5*logvar)
+        # Decoder layers
+        self.decoder_hidden = nn.Linear(config.latent_dim, config.hidden_dim)
+        self.decoder_output = nn.Linear(config.hidden_dim, config.input_dim)
+
+    def encode(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Encode input to latent space parameters.
+
+        Args:
+            x: Input tensor [batch_size, input_dim]
+
+        Returns:
+            Tuple of (mean, log_variance) tensors [batch_size, latent_dim]
+        """
+        hidden = F.relu(self.encoder_hidden(x))
+        mu = self.encoder_mu(hidden)
+        logvar = self.encoder_logvar(hidden)
+        return mu, logvar
+
+    def reparameterize(self, mu: torch.Tensor, logvar: torch.Tensor) -> torch.Tensor:
+        """
+        Reparameterization trick for backpropagation through stochastic sampling.
+
+        Args:
+            mu: Mean tensor [batch_size, latent_dim]
+            logvar: Log-variance tensor [batch_size, latent_dim]
+
+        Returns:
+            Sampled latent vector [batch_size, latent_dim]
+        """
+        std = torch.exp(0.5 * logvar)
         eps = torch.randn_like(std)
-        return mu + eps*std
+        return mu + eps * std
 
-    def decode(self, x_d):
-        h3 = F.relu(self.fc3(x_d))
-        return torch.sigmoid(self.fc4(h3))
+    def decode(self, z: torch.Tensor) -> torch.Tensor:
+        """
+        Decode latent representation to output space.
 
-    def forward(self, o_d):
-        mu, logvar = self.encode(o_d.view(-1, 784))
-        x_d = self.reparameterize(mu, logvar)
-        return self.decode(x_d), mu, logvar, x_d
-     
-    # Reconstruction + KL divergence losses summed over all elements and batch
-    def loss_function(self, recon_x, o_d, en_mu, en_logvar, gmm_mu, gmm_var, iteration):
-        BCE = F.binary_cross_entropy(recon_x, o_d.view(-1, 784), reduction='sum')
-        
-        # see Appendix B from VAE paper:
-        # Kingma and Welling. Auto-Encoding Variational Bayes. ICLR, 2014
-        # https://arxiv.org/abs/1312.6114 
-        if iteration != 0: 
-            gmm_mu = nn.Parameter(gmm_mu)
-            prior_mu = gmm_mu
-            prior_mu.requires_grad = False
-            prior_mu = prior_mu.expand_as(en_mu).to(device)
-            gmm_var = nn.Parameter(gmm_var)
-            prior_var = gmm_var
-            prior_var.requires_grad = False
-            prior_var = prior_var.expand_as(en_logvar).to(device)
-            prior_logvar = nn.Parameter(prior_var.log())
-            prior_logvar.requires_grad = False
-            prior_logvar = prior_logvar.expand_as(en_logvar).to(device)
-            
-            var_division = en_logvar.exp() / prior_var # Σ_0 / Σ_1
-            diff = en_mu - prior_mu # μ_１ - μ_0
-            diff_term = diff *diff / prior_var # (μ_1 - μ_0)(μ_1 - μ_0)/Σ_1
-            logvar_division = prior_logvar - en_logvar # log|Σ_1| - log|Σ_0| = log(|Σ_1|/|Σ_2|)
-            KLD = 0.5 * ((var_division + diff_term + logvar_division).sum(1) - x_dim)
+        Args:
+            z: Latent tensor [batch_size, latent_dim]
+
+        Returns:
+            Reconstructed output [batch_size, input_dim]
+        """
+        hidden = F.relu(self.decoder_hidden(z))
+        return torch.sigmoid(self.decoder_output(hidden))
+
+    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        Forward pass through VAE.
+
+        Args:
+            x: Input tensor [batch_size, ...]
+
+        Returns:
+            Tuple of (reconstruction, mu, logvar, latent_sample)
+        """
+        x_flat = x.view(-1, self.config.input_dim)
+        mu, logvar = self.encode(x_flat)
+        z = self.reparameterize(mu, logvar)
+        reconstruction = self.decode(z)
+        return reconstruction, mu, logvar, z
+
+    def compute_loss(
+        self,
+        reconstruction: torch.Tensor,
+        target: torch.Tensor,
+        mu: torch.Tensor,
+        logvar: torch.Tensor,
+        gmm_mu: Optional[torch.Tensor] = None,
+        gmm_var: Optional[torch.Tensor] = None,
+        device: torch.device = torch.device("cpu")
+    ) -> torch.Tensor:
+        """
+        Compute VAE loss (reconstruction + KL divergence).
+
+        Reference: Kingma and Welling. Auto-Encoding Variational Bayes. ICLR, 2014
+        https://arxiv.org/abs/1312.6114
+
+        Args:
+            reconstruction: Reconstructed output [batch_size, input_dim]
+            target: Original input [batch_size, input_dim]
+            mu: Encoder mean [batch_size, latent_dim]
+            logvar: Encoder log-variance [batch_size, latent_dim]
+            gmm_mu: GMM mean parameters (None for standard normal prior)
+            gmm_var: GMM variance parameters (None for standard normal prior)
+            device: Device for computation
+
+        Returns:
+            Total loss tensor
+        """
+        # Reconstruction loss (Binary Cross-Entropy)
+        target_flat = target.view(-1, self.config.input_dim)
+        reconstruction_loss = F.binary_cross_entropy(
+            reconstruction, target_flat, reduction="sum"
+        )
+
+        # KL divergence
+        if gmm_mu is not None and gmm_var is not None:
+            # Use GMM parameters as prior (mutual learning iterations > 0)
+            kl_divergence = self._compute_gmm_kl_divergence(
+                mu, logvar, gmm_mu, gmm_var, device
+            )
         else:
-            KLD = -0.5 * torch.sum(1 + en_logvar - en_mu.pow(2) - en_logvar.exp())
-        return BCE + KLD
+            # Use standard normal prior (first iteration)
+            kl_divergence = self._compute_standard_kl_divergence(mu, logvar)
 
-def train(iteration, gmm_mu, gmm_var, epoch, train_loader, all_loader, model_dir="./vae_gmm"):
-    prior_mean = torch.Tensor(len(train_loader), x_dim).float().fill_(0.0) # 最初のVAEの事前分布の\mu
-    model = VAE().to(device)
-    print("VAE Training Start")
-    #loss_list = []
-    #epoch_list = np.arange(epoch)
-    #model.load_state_dict(torch.load(save_dir+"/vae.pth"))
-    #if first!=True:
-        #print("前回の学習パラメータの読み込み")
-        #model.load_state_dict(torch.load(save_dir+"/vae.pth"))
-    
-    #model.load_state_dict(torch.load(save_dir))
-    optimizer = optim.Adam(model.parameters(), lr=1e-3)
-    loss_list = np.zeros((epoch))
-    for i in range(epoch):
-        model.train()
-        train_loss = 0
-        for batch_idx, (data, _) in enumerate(train_loader):
-            data = data.to(device)
-            optimizer.zero_grad()
-            recon_batch, mu, logvar, x_d = model(data)
-            if iteration==0: # when mutual learning first iteration prior is N(0,I)
-                loss = model.loss_function(recon_batch, data, mu, logvar, gmm_mu=None, gmm_var=None, iteration=iteration)
-            else: # when mutual learning first iteration prior is N(gmm_mu,gmm_var)
-                loss = model.loss_function(recon_batch, data, mu, logvar, gmm_mu[batch_idx], gmm_var[batch_idx], iteration=iteration)
-            loss = loss.mean()
-            loss.backward()
-            train_loss += loss.item()
-            optimizer.step()
-        if i == 0 or (i+1) % 50 == 0 or i == (epoch-1):
-            print('====> Epoch: {} Average loss: {:.4f}'.format(
-            i+1, train_loss / len(train_loader.dataset)))
-            
-        loss_list[i] = -(train_loss / len(train_loader.dataset))
-    
-    # plot loss
+        return reconstruction_loss + kl_divergence
+
+    def _compute_standard_kl_divergence(
+        self, mu: torch.Tensor, logvar: torch.Tensor
+    ) -> torch.Tensor:
+        """Compute KL divergence with standard normal prior N(0,I)."""
+        return -0.5 * torch.sum(1 + logvar - mu.pow(2) - logvar.exp())
+
+    def _compute_gmm_kl_divergence(
+        self,
+        mu: torch.Tensor,
+        logvar: torch.Tensor,
+        gmm_mu: torch.Tensor,
+        gmm_var: torch.Tensor,
+        device: torch.device
+    ) -> torch.Tensor:
+        """Compute KL divergence with GMM prior."""
+        # Convert GMM parameters to appropriate format
+        prior_mu = gmm_mu.to(device).expand_as(mu)
+        prior_var = gmm_var.to(device).expand_as(logvar)
+        prior_logvar = prior_var.log()
+
+        # KL divergence components
+        var_division = logvar.exp() / prior_var  # σ²_q / σ²_p
+        diff = mu - prior_mu  # μ_q - μ_p
+        diff_term = diff * diff / prior_var  # (μ_q - μ_p)² / σ²_p
+        logvar_division = prior_logvar - logvar  # log(σ²_p) - log(σ²_q)
+
+        kl_per_sample = 0.5 * (
+            (var_division + diff_term + logvar_division).sum(1) - self.config.latent_dim
+        )
+        return kl_per_sample.sum()
+
+
+def save_model_and_losses(
+    model: VAE, loss_list: np.ndarray, iteration: int, model_dir: str
+) -> None:
+    """Save trained model and loss history."""
+    # Save model state
+    model_path = f"{model_dir}/pth/vae_{iteration}.pth"
+    torch.save(model.state_dict(), model_path)
+
+    # Save loss history
+    loss_path = f"{model_dir}/npy/loss_{iteration}.npy"
+    np.save(loss_path, loss_list)
+
+
+def plot_training_losses(
+    loss_list: np.ndarray, iteration: int, model_dir: str
+) -> None:
+    """Plot and save training loss curves."""
     plt.figure()
-    plt.plot(range(0,epoch), loss_list, color="blue", label="ELBO")
-    if iteration!=0: 
-        loss_0 = np.load(model_dir+'/npy/loss_0.npy')
-        plt.plot(range(0,epoch), loss_0, color="red", label="ELBO_I0")
-    plt.xlabel('epoch'); plt.ylabel('ELBO'); plt.legend(loc='lower right')
-    plt.savefig(model_dir+'/graph/vae_loss_'+str(iteration)+'.png')
+    plt.plot(range(len(loss_list)), loss_list, color="blue", label="ELBO")
+
+    # Compare with first iteration if available
+    if iteration != 0:
+        try:
+            loss_0 = np.load(f"{model_dir}/npy/loss_0.npy")
+            plt.plot(range(len(loss_0)), loss_0, color="red", label="ELBO_I0")
+        except FileNotFoundError:
+            pass  # Skip comparison if first iteration data not available
+
+    plt.xlabel("Epoch")
+    plt.ylabel("ELBO")
+    plt.legend(loc="lower right")
+    plt.title(f"VAE Training Loss - Iteration {iteration}")
+
+    # Save plot
+    plot_path = f"{model_dir}/graph/vae_loss_{iteration}.png"
+    plt.savefig(plot_path)
     plt.close()
-    np.save(model_dir+'/npy/loss_'+str(iteration)+'.npy', np.array(loss_list)) # save loss as a .npy 
-    torch.save(model.state_dict(), model_dir+"/pth/vae_"+str(iteration)+".pth") # save model as a .pth 
 
-    # inference of latent variables for all data points
-    x_d, label = send_all_z(iteration=iteration, all_loader=all_loader, model_dir=model_dir)
-    return x_d, label, loss_list
-    
 
-def decode(iteration, decode_k, sample_num, model_dir="./vae_gmm"):
-    model = VAE().to(device)
-    model.load_state_dict(torch.load(str(model_dir)+"/pth/vae_"+str(iteration)+".pth"))
-    model.eval()
-    mu_gmm_kd, lambda_gmm_kdd, pi_gmm_k = get_param(iteration, model_dir=model_dir)
-    manual_sample, random_sample = sample(iteration=iteration, x_dim=x_dim, 
-                     mu_gmm=mu_gmm_kd, lambda_gmm=lambda_gmm_kdd, 
-                     sample_num=sample_num, sample_k=decode_k, model_dir=model_dir
-                     )
-    sample_d = manual_sample
-    sample_d = torch.from_numpy(sample_d.astype(np.float32)).clone()
-    with torch.no_grad():
-        sample_d = sample_d.to(device)
-        #sample_d = torch.from_numpy(sample_d).to(device)
-        sample_d = model.decode(sample_d).cpu()
-        save_image(sample_d.view(sample_num, 1, 28, 28),model_dir+'/recon/manual_'+str(decode_k)+'.png')
-    
+def train_single_epoch(
+    model: VAE,
+    train_loader: DataLoader,
+    optimizer: optim.Optimizer,
+    iteration: int,
+    gmm_mu: Optional[torch.Tensor],
+    gmm_var: Optional[torch.Tensor],
+    device: torch.device
+) -> float:
+    """Train VAE for one epoch."""
+    model.train()
+    total_loss = 0.0
 
-def plot_latent(iteration, all_loader, model_dir="./vae_gmm"): # VAEの潜在空間を可視化するメソッド
-    print("Plot latent space")
-    model = VAE().to(device)
-    model.load_state_dict(torch.load(model_dir+"/pth/vae_"+str(iteration)+".pth"))
-    model.eval()
-    for batch_idx, (data, label) in enumerate(all_loader):
+    for batch_idx, (data, _) in enumerate(train_loader):
         data = data.to(device)
-        recon_batch, mu, logvar, x_d = model(data)
-        x_d = x_d.cpu()
-        visualize_ls(iteration, x_d.detach().numpy(), label, model_dir)
-        break
+        optimizer.zero_grad()
 
-def test(epoch):
-    model = VAE().to(device)
-    model.load_state_dict(torch.load(file_name+"/vae.pth"))
+        # Forward pass
+        reconstruction, mu, logvar, latent = model(data)
+
+        # Compute loss
+        if iteration == 0:
+            # First iteration: use standard normal prior
+            loss = model.compute_loss(
+                reconstruction, data, mu, logvar, device=device
+            )
+        else:
+            # Subsequent iterations: use GMM prior
+            batch_gmm_mu = gmm_mu[batch_idx] if gmm_mu is not None else None
+            batch_gmm_var = gmm_var[batch_idx] if gmm_var is not None else None
+            loss = model.compute_loss(
+                reconstruction, data, mu, logvar,
+                batch_gmm_mu, batch_gmm_var, device
+            )
+
+        # Backward pass
+        loss = loss.mean()
+        loss.backward()
+        optimizer.step()
+
+        total_loss += loss.item()
+
+    return total_loss
+
+
+def train(
+    iteration: int,
+    gmm_mu: Optional[torch.Tensor],
+    gmm_var: Optional[torch.Tensor],
+    epoch: int,
+    train_loader: DataLoader,
+    all_loader: DataLoader,
+    model_dir: str = "./vae_gmm",
+    device: torch.device = torch.device("cpu")
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Train VAE model for specified number of epochs.
+
+    Args:
+        iteration: Current mutual learning iteration
+        gmm_mu: GMM mean parameters (None for first iteration)
+        gmm_var: GMM variance parameters (None for first iteration)
+        epoch: Number of training epochs
+        train_loader: DataLoader for training batches
+        all_loader: DataLoader for all data (used for latent variable extraction)
+        model_dir: Directory to save model and results
+        device: Device for computation
+
+    Returns:
+        Tuple of (latent_variables, labels, loss_history)
+    """
+    print(f"VAE Training Start - Iteration {iteration}")
+
+    # Initialize model and optimizer
+    config = VAEConfig()
+    model = VAE(config).to(device)
+    optimizer = optim.Adam(model.parameters(), lr=config.learning_rate)
+
+    # Track losses
+    loss_history = np.zeros(epoch)
+
+    # Training loop
+    for epoch_idx in range(epoch):
+        epoch_loss = train_single_epoch(
+            model, train_loader, optimizer, iteration,
+            gmm_mu, gmm_var, device
+        )
+
+        # Store negative loss (ELBO)
+        avg_loss = epoch_loss / len(train_loader.dataset)
+        loss_history[epoch_idx] = -avg_loss
+
+        # Log progress
+        if (epoch_idx == 0 or (epoch_idx + 1) % config.log_interval == 0 or
+            epoch_idx == epoch - 1):
+            print(f"====> Epoch: {epoch_idx + 1}/{epoch}, Average loss: {avg_loss:.4f}")
+
+    # Save model and results
+    save_model_and_losses(model, loss_history, iteration, model_dir)
+    plot_training_losses(loss_history, iteration, model_dir)
+
+    # Extract latent variables for all data
+    latent_vars, labels = extract_latent_variables(
+        model, all_loader, device
+    )
+
+    return latent_vars, labels, loss_history
+
+
+def load_trained_model(
+    iteration: int, model_dir: str, device: torch.device
+) -> VAE:
+    """Load a trained VAE model from checkpoint."""
+    config = VAEConfig()
+    model = VAE(config).to(device)
+    model_path = f"{model_dir}/pth/vae_{iteration}.pth"
+    model.load_state_dict(torch.load(model_path, map_location=device))
     model.eval()
-    test_loss = 0
+    return model
+
+
+def extract_latent_variables(
+    model: VAE, data_loader: DataLoader, device: torch.device
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Extract latent variables and labels from all data using trained VAE.
+
+    Args:
+        model: Trained VAE model
+        data_loader: DataLoader containing all data
+        device: Device for computation
+
+    Returns:
+        Tuple of (latent_variables, labels) as numpy arrays
+    """
+    model.eval()
     with torch.no_grad():
-        for i, (data, _) in enumerate(test_loader):
+        for batch_idx, (data, labels) in enumerate(data_loader):
             data = data.to(device)
-            recon_batch, mu, logvar = model(data)
-            loss = model.loss_function(recon_batch, data, mu, logvar, args.category)
-            test_loss += loss.mean()
-            test_loss.item()
-            if i == 0:
-                n = min(data.size(0), 18)
-                comparison = torch.cat([data[:n],
-                                      recon_batch.view(args.batch_size, 1, 28, 28)[:n]])
-                save_image(comparison.cpu(),
-                         'image/recon_' + str(epoch) + '.png', nrow=n)
+            _, _, _, latent_vars = model(data)
+            latent_vars = latent_vars.cpu()
+            labels = labels.cpu()
+            # Only process the first (and typically only) batch for all_loader
+            break
 
-def send_all_z(iteration, all_loader, model_dir="./vae_gmm"): # method to send vae latent variable:x_d to gmm
-    model = VAE().to(device)
-    model.load_state_dict(torch.load(model_dir+"/pth/vae_"+str(iteration)+".pth"))
-    model.eval()
-    for batch_idx, (data, label) in enumerate(all_loader):
-        data = data.to(device)
-        recon_batch, mu, logvar, x_d = model(data)
-        x_d = x_d.cpu()
-        label = label.cpu()
-    return x_d.detach().numpy(), label.detach().numpy()
+    return latent_vars.detach().numpy(), labels.detach().numpy()
+
+
+def decode(
+    iteration: int,
+    decode_k: int,
+    sample_num: int,
+    model_dir: str = "./vae_gmm",
+    device: torch.device = torch.device("cpu")
+) -> None:
+    """
+    Reconstruct images from GMM parameters using trained VAE decoder.
+
+    Args:
+        iteration: Which iteration's model to load
+        decode_k: Cluster number of Gaussian distribution for sampling
+        sample_num: Number of samples to generate
+        model_dir: Directory containing model files
+        device: Device for computation
+    """
+    print(f"Reconstructing {sample_num} images from GMM cluster {decode_k}")
+
+    # Load trained model
+    model = load_trained_model(iteration, model_dir, device)
+
+    # Get GMM parameters and generate samples
+    config = VAEConfig()
+    mu_gmm, lambda_gmm, pi_gmm = get_param(iteration, model_dir=model_dir)
+    manual_sample, _ = sample(
+        iteration=iteration,
+        x_dim=config.latent_dim,
+        mu_gmm=mu_gmm,
+        lambda_gmm=lambda_gmm,
+        sample_num=sample_num,
+        sample_k=decode_k,
+        model_dir=model_dir,
+    )
+
+    # Convert to tensor and generate reconstructions
+    samples = torch.from_numpy(manual_sample.astype(np.float32)).to(device)
+
+    with torch.no_grad():
+        reconstructions = model.decode(samples).cpu()
+        # Save reconstructed images
+        output_path = f"{model_dir}/recon/manual_{decode_k}.png"
+        save_image(
+            reconstructions.view(sample_num, 1, 28, 28),
+            output_path
+        )
+        print(f"Saved reconstructed images to: {output_path}")
+
+
+def plot_latent(
+    iteration: int,
+    all_loader: DataLoader,
+    model_dir: str = "./vae_gmm",
+    device: torch.device = torch.device("cpu")
+) -> None:
+    """
+    Visualize VAE latent space using all data points.
+
+    Args:
+        iteration: Current iteration number
+        all_loader: DataLoader containing all data
+        model_dir: Directory for saving visualizations
+        device: Device for computation
+    """
+    print("Plotting latent space visualization")
+
+    # Load trained model
+    model = load_trained_model(iteration, model_dir, device)
+
+    # Extract latent variables for visualization
+    latent_vars, labels = extract_latent_variables(model, all_loader, device)
+
+    # Create visualization using tool function
+    visualize_ls(iteration, latent_vars, labels, model_dir)

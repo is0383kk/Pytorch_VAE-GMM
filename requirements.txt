@@ -1,0 +1,21 @@
+# PyTorch VAE-GMM Requirements
+# Core deep learning framework
+torch>=1.5.1
+torchvision>=0.6.1
+
+# Numerical computing
+numpy>=1.19.0
+
+# Statistical computing
+scipy>=1.5.0
+
+# Machine learning utilities
+scikit-learn>=0.23.0
+
+# Plotting and visualization
+matplotlib>=3.3.0
+
+# Optional: For better performance with numerical operations
+# Uncomment if needed
+# mkl>=2021.1.1
+# mkl-service>=2.3.0
